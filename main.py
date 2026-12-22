@@ -319,6 +319,9 @@ def init_db():
                   "last_error='Retrying previously failed send' WHERE status='failed'")
         c.execute("UPDATE bot_outbox SET status='pending', locked_at=NULL, available_at=now() "
                   "WHERE status='sending' AND locked_at < now() - interval '2 minutes'")
+        # Unstick stale pending inbox rows (e.g. after crash/redeploy) so they never block newer messages.
+        c.execute("UPDATE bot_inbox SET status='failed', last_error='stale pending on startup' "
+                  "WHERE status='pending' AND available_at < now() - interval '10 minutes'")
         # «Не беспокоить»: по просьбе человека напоминания и рассылки ему не приходят.
         # Таблица общая с email_campaign.py и call_campaign.py.
         c.execute("""CREATE TABLE IF NOT EXISTS opt_out (
@@ -5232,10 +5235,12 @@ def _process_one_inbox():
               AND NOT EXISTS (
                   SELECT 1 FROM bot_inbox older
                   WHERE older.user_id=m.user_id
+                    AND older.peer_id=m.peer_id
+                    AND older.status='pending'
+                    AND older.available_at <= now()
                     AND (older.vk_date < m.vk_date
                          OR (older.vk_date=m.vk_date AND older.vk_message_id<m.vk_message_id)
                          OR (older.vk_date=m.vk_date AND older.vk_message_id=m.vk_message_id AND older.id<m.id))
-                    AND older.status='pending'
               )
             ORDER BY m.vk_date, m.vk_message_id, m.id
             FOR UPDATE SKIP LOCKED
@@ -5423,10 +5428,12 @@ def _count_ready_inbox():
               AND NOT EXISTS (
                   SELECT 1 FROM bot_inbox older
                   WHERE older.user_id=m.user_id
+                    AND older.peer_id=m.peer_id
+                    AND older.status='pending'
+                    AND older.available_at <= now()
                     AND (older.vk_date < m.vk_date
                          OR (older.vk_date=m.vk_date AND older.vk_message_id<m.vk_message_id)
                          OR (older.vk_date=m.vk_date AND older.vk_message_id=m.vk_message_id AND older.id<m.id))
-                    AND older.status='pending'
               )
         """)
         return c.fetchone()[0]

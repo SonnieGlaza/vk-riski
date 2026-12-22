@@ -4803,6 +4803,106 @@ def _schedule_broadcast(admin_id):
         return
     _submit_broadcast(admin_id)
 
+
+ACTIVE_WINDOW_HOURS = int(os.getenv("ACTIVE_WINDOW_HOURS", "30"))
+ACTIVE_BROADCAST_LIMIT = int(os.getenv("ACTIVE_BROADCAST_LIMIT", "5000"))
+ACTIVE_BROADCAST_TEXT = (
+    "Здравствуйте! В работе бота были ошибки — теперь всё исправлено. "
+    "Приносим извинения за неудобства. Если анкета не отправилась или бот не отвечал, "
+    "попробуйте пройти её снова: нажмите кнопку ниже или отправьте /restart."
+)
+
+def _fetch_recent_active(limit=ACTIVE_BROADCAST_LIMIT):
+    """Пользователи, которые писали боту за последние ACTIVE_WINDOW_HOURS часов."""
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute(
+            "SELECT DISTINCT m.user_id FROM bot_inbox m "
+            "LEFT JOIN opt_out o ON o.user_id = m.user_id "
+            "WHERE m.received_at >= now() - make_interval(hours => %s) "
+            "AND m.user_id > 0 AND o.user_id IS NULL "
+            "ORDER BY m.user_id LIMIT %s",
+            (ACTIVE_WINDOW_HOURS, limit)
+        )
+        return [row[0] for row in c.fetchall()]
+    finally:
+        release_db(conn)
+
+def _broadcast_active(admin_id, inbox_id=None):
+    if not _broadcast_guard.acquire(blocking=False):
+        _queue_export_reply(admin_id, "Рассылка уже идёт — подождите её окончания.", inbox_id)
+        return
+    try:
+        targets = _fetch_recent_active()
+        if not targets:
+            _queue_export_reply(admin_id, "Рассылка: активных за последние %s ч. нет." % ACTIVE_WINDOW_HOURS, inbox_id)
+            return
+        log.info("Рассылка активным запущена admin=%s targets=%s", admin_id, len(targets))
+        _queue_export_reply(admin_id, "Рассылка запущена: %s получателей." % len(targets), inbox_id)
+        sent = 0
+        failed = 0
+        skipped = 0
+        for index, user_id in enumerate(targets, start=1):
+            _wait_while_live_messages()
+            try:
+                with _lock_user(user_id):
+                    try:
+                        if is_opted_out(user_id):
+                            skipped += 1
+                            continue
+                    except Exception:
+                        log.exception("Не удалось проверить opt-out user=%s", user_id)
+                    result = send_message(user_id, ACTIVE_BROADCAST_TEXT, KB_START)
+                if result:
+                    sent += 1
+                    record_outreach_action(user_id, None, "vk", "Рассылка: ошибки исправлены")
+                else:
+                    failed += 1
+            except Exception:
+                log.exception("Рассылка активным: не удалось отправить user=%s", user_id)
+                failed += 1
+            if index % REMINDER_BROADCAST_PROGRESS_EVERY == 0:
+                log.info("Рассылка активным: обработано %s из %s (успешно %s, ошибок %s)", index, len(targets), sent, failed)
+            time.sleep(REMINDER_BROADCAST_DELAY)
+        summary = (
+            "Рассылка активным завершена." + NL + NL
+            + "Всего: %s" + NL + NL
+            + "Отправлено: %s" + NL + NL
+            + "Не доставлено: %s" + NL + NL
+            + "Пропущено (отписались): %s"
+        ) % (len(targets), sent, failed, skipped)
+        log.info("Рассылка активным завершена admin=%s targets=%s sent=%s failed=%s skipped=%s", admin_id, len(targets), sent, failed, skipped)
+        _queue_export_reply(admin_id, summary, inbox_id)
+    except Exception:
+        log.exception("Рассылка активным упала admin=%s", admin_id)
+        try:
+            _queue_export_reply(admin_id, "Рассылка прервана из-за ошибки. Попробуйте ещё раз.", inbox_id)
+        except Exception:
+            log.exception("Не удалось отправить отчёт по рассылке admin=%s", admin_id)
+    finally:
+        _broadcast_guard.release()
+
+def _submit_active_broadcast(admin_id, inbox_id=None):
+    try:
+        if _executor_heavy is None:
+            raise RuntimeError("Тяжёлый исполнитель не готов")
+        _executor_heavy.submit(_broadcast_active, admin_id, inbox_id)
+        log.info("Запуск рассылки активным поставлен в очередь admin=%s", admin_id)
+    except Exception:
+        log.exception("Не удалось поставить рассылку активным в очередь admin=%s", admin_id)
+        try:
+            _queue_export_reply(admin_id, "Не удалось запустить рассылку. Повторите позже.", inbox_id)
+        except Exception:
+            log.exception("Не удалось отправить ответ об ошибке рассылки admin=%s", admin_id)
+
+def _schedule_active_broadcast(admin_id):
+    context = _current_inbox_context()
+    if context is not None:
+        context["broadcasts"].append((admin_id, context["inbox_id"]))
+        return
+    _submit_active_broadcast(admin_id)
+
 # ----------------- ОСНОВНАЯ ЛОГИКА -----------------
 
 _USER_LOCKS = {}
@@ -5011,6 +5111,16 @@ def handle_message(user_id, text, attachments=None):
                 "О ходе и итогах сообщу отдельными сообщениями."
             )
             _schedule_broadcast(user_id)
+        else:
+            send_message(user_id, MESSAGES["admin_only"])
+        return
+
+    if text_lower in ["/активные", "/active"]:
+        is_admin = user_id in ADMIN_IDS
+        log.info("Запрошена рассылка активным user=%s is_admin=%s", user_id, is_admin)
+        if is_admin:
+            send_message(user_id, "Запускаю рассылку активным за последние %s ч." % ACTIVE_WINDOW_HOURS)
+            _schedule_active_broadcast(user_id)
         else:
             send_message(user_id, MESSAGES["admin_only"])
         return
